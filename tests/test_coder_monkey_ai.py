@@ -4,6 +4,7 @@ import math
 import unittest
 
 from coder_monkey_ai import CoderMonkeyAI, MathEngine
+from coder_monkey_ai.reasoning import ReasoningTrace, StepKind
 
 
 class TestMathEngine(unittest.TestCase):
@@ -120,3 +121,44 @@ class TestModelQA(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
+
+
+class TestReasoning(unittest.TestCase):
+    """思考链（CoT）能力测试"""
+
+    def setUp(self):
+        self.ai = CoderMonkeyAI()
+
+    def test_think_returns_trace(self):
+        ans, tr = self.ai.think("求 x^2-5x+6=0 的根")
+        self.assertTrue(ans)
+        self.assertGreaterEqual(len(tr.steps), 4)
+        kinds = [s.kind for s in tr.steps]
+        self.assertIn(StepKind.UNDERSTAND, kinds)
+        self.assertIn(StepKind.CONCLUDE, kinds)
+
+    def test_ask_with_cot_prefix(self):
+        out = self.ai.ask("思考: 求 x^3-3*x 的极值")
+        self.assertIn("思考过程", out)
+        self.assertIn("解答", out)
+
+    def test_verify_backtrack(self):
+        tr = ReasoningTrace("坏题")
+        ok = tr.verify(lambda: False, "必然失败的检查")
+        self.assertFalse(ok)
+        self.assertEqual(tr.backtracks, 1)
+        self.assertIn(StepKind.BACKTRACK, [s.kind for s in tr.steps])
+
+    def test_max_steps_guard(self):
+        tr = ReasoningTrace("超长")
+        tr.max_steps = 3
+        for i in range(3):
+            tr.think(StepKind.DERIVE, f"step{i}")
+        with self.assertRaises(RuntimeError):
+            tr.think(StepKind.DERIVE, "overflow")
+
+    def test_render_contains_confidence(self):
+        _, tr = self.ai.think("等比数列 a1=2 q=3 n=5")
+        text = tr.render()
+        self.assertIn("综合置信度", text)
+        self.assertIn("共", text)

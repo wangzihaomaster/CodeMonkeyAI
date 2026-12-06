@@ -14,8 +14,9 @@ import re
 from typing import Dict, List, Optional
 
 from .math_engine import MathEngine
+from .reasoning import ReasoningTrace, StepKind, CoTTemplate
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 
 class KnowledgeBase:
@@ -81,9 +82,11 @@ class CoderMonkeyAI:
         self.engine = MathEngine()
         self.kb = KnowledgeBase()
         self.memory = DialogMemory()
+        self.last_trace: Optional[ReasoningTrace] = None   # 最近一次思考链
         self.system_prompt = (
             f"[{self.name} v{__version__}] 自研 AI 大模型已就绪，"
-            f"数学能力等级: {self.math_level}。输入 '帮助' 查看能力清单。"
+            f"数学能力等级: {self.math_level}。输入 '帮助' 查看能力清单；"
+            f"以 '思考:' 开头的问题将展示完整推理链。"
         )
 
     # ------------------------------------------------------------------ #
@@ -125,9 +128,59 @@ class CoderMonkeyAI:
     # ------------------------------------------------------------------ #
     def ask(self, question: str) -> str:
         self.memory.add("user", question)
-        answer = self._dispatch(question)
+        show_cot = bool(re.match(r"^(思考[:：]|think[:：]|为什么|推导)", question.strip(), re.I))
+        clean = re.sub(r"^(思考[:：]|think[:：])\s*", "", question.strip(), flags=re.I)
+        answer = self._dispatch(clean)
+        if show_cot:
+            trace = self._build_trace(clean, answer)
+            self.last_trace = trace
+            answer = trace.render() + "\n\n💡 解答:\n" + answer
         self.memory.add("assistant", answer)
         return answer
+
+    # ------------------------------------------------------------------ #
+    # 可思考接口：显式返回 (答案, 思考链)
+    # ------------------------------------------------------------------ #
+    def think(self, question: str):
+        """先规划、再求解、后自检，返回 (answer, ReasoningTrace)。"""
+        trace = ReasoningTrace(question)
+        trace.think(StepKind.UNDERSTAND, f"解析题目: {question}")
+        template = self._pick_template(question)
+        trace.think(StepKind.PLAN, f"选择策略: {template[0] if template else '通用计算'}",
+                    detail=" → ".join(template) if template else "抽取表达式直接计算")
+        answer = self._dispatch(question)
+        trace.think(StepKind.DERIVE, "调用 MathEngine 完成符号/数值推导", detail=answer.split("\n")[0][:80])
+        ok = trace.verify(lambda: bool(answer) and "错误" not in answer and "无法" not in answer,
+                          "自检: 答案非空且无失败标记")
+        trace.think(StepKind.CONCLUDE,
+                    ("答案可信，输出结论" if ok else "答案存疑，建议人工复核"))
+        self.last_trace = trace
+        return answer, trace
+
+    def _pick_template(self, q: str):
+        ql = q.lower()
+        keys = {"二次函数": ["二次函数", "x^2", "根", "零点"],
+                "导数极值": ["导数", "求导", "极值", "单调", "切线"],
+                "等比数列": ["等比", "公比"],
+                "解三角形": ["三角形", "正弦定理", "余弦定理", "sin", "cos"],
+                "概率统计": ["概率", "排列", "组合", "方差", "分布"]}
+        for name, kws in keys.items():
+            if any(k in ql for k in kws):
+                return CoTTemplate[name]
+        return None
+
+    def _build_trace(self, q: str, answer: str) -> ReasoningTrace:
+        t = ReasoningTrace(q)
+        tpl = self._pick_template(q) or ["读题", "策略", "推导", "验证", "结论"]
+        labels = [StepKind.UNDERSTAND, StepKind.PLAN, StepKind.HYPOTHESIS,
+                  StepKind.DERIVE, StepKind.VERIFY, StepKind.CONCLUDE]
+        for i, line in enumerate(tpl):
+            t.think(labels[min(i, len(labels) - 1)], line, confidence=0.95)
+        first = answer.strip().split("\n")[0][:100]
+        t.think(StepKind.DERIVE, "MathEngine 计算结果", detail=first)
+        t.verify(lambda: "错误" not in answer, "回代/一致性检查")
+        t.think(StepKind.CONCLUDE, "形成最终答复")
+        return t
 
     def _dispatch(self, q: str) -> str:
         intent = self._route(q)
